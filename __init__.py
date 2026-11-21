@@ -1,0 +1,144 @@
+"""Segment loops around an existing H3 two-pass graph. Fixed 24 fps."""
+import math
+
+STATE='H3_COMPACT_STATE'
+def aligned(frames):
+    return 5+17*max(0,math.ceil((frames-5)/17))
+def layout(total, length, overlap):
+    if total < 1:
+        raise ValueError('Master audio must contain at least one frame of duration')
+    if length<22 or (length-5)%17 or length>3592:
+        raise ValueError('Segment frames must be 5+17*n, between 22 and 3592')
+    if overlap<5 or (overlap-5)%17 or overlap>=length:
+        raise ValueError('Overlap must be 5+17*n and smaller than segment frames')
+    result=[];start=0
+    while start<total:
+        size=min(length,aligned(total-start));result.append((start,size))
+        if start+size>=total:break
+        start+=size-overlap
+    return result
+
+class H3CompactStart:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required':{'audio':('AUDIO',),'segment_frames':('INT',{'default':124,'min':22,'step':17}),'overlap_frames':('INT',{'default':22,'min':5,'step':17})},
+          'optional':{'state':(STATE,),**{f'video{i}':('IMAGE',) for i in range(3)},**{f'video_audio{i}':('AUDIO',) for i in range(3)}},'hidden':{'unique_id':'UNIQUE_ID'}}
+    RETURN_TYPES=('H3_COMPACT_FLOW',STATE,'INT','AUDIO','IMAGE','IMAGE','IMAGE','AUDIO','AUDIO','AUDIO')
+    RETURN_NAMES=('flow','state','length','audio','video0','video1','video2','video_audio0','video_audio1','video_audio2')
+    FUNCTION='run';CATEGORY='MiniMax H3/Compact Loop'
+    def run(self,audio,segment_frames,overlap_frames,state=None,unique_id=None,**videos):
+        import torch
+        sr=int(audio['sample_rate']);wave=audio['waveform']
+        total=math.ceil(wave.shape[-1]*24/sr)
+        windows=layout(total,segment_frames,overlap_frames)
+        state=dict(state or {'index':0,'frames':[]})
+        index=state['index'];start,length=windows[index]
+        state.update(start=start,length=length,total=total,count=len(windows),overlap=overlap_frames if index else 0)
+        a=round(start*sr/24);b=round((start+length)*sr/24)
+        piece=wave[...,a:min(b,wave.shape[-1])]
+        piece=torch.nn.functional.pad(piece,(0,max(0,b-a-piece.shape[-1])))
+        clips=[]
+        for i in range(3):
+            value=videos.get(f'video{i}')
+            if value is not None:
+                if len(value)<min(start+length,total):
+                    raise ValueError(f'video{i} is shorter than the requested audio timeline')
+                value=value[start:min(start+length,len(value))]
+                if len(value)<length:value=torch.cat([value,value[-1:].repeat(length-len(value),1,1,1)])
+            clips.append(value)
+        paired=[]
+        for i in range(3):
+            value=videos.get(f'video_audio{i}')
+            if value is not None:
+                rate=int(value['sample_rate']);w=value['waveform']
+                left=round(start*rate/24);right=round((start+length)*rate/24)
+                if w.shape[-1]<round(min(start+length,total)*rate/24):
+                    raise ValueError(f'video_audio{i} is shorter than the source timeline')
+                w=w[...,left:min(right,w.shape[-1])]
+                w=torch.nn.functional.pad(w,(0,max(0,right-left-w.shape[-1])))
+                value=dict(value,waveform=w)
+            paired.append(value)
+        return ('loop',state,length,dict(audio,waveform=piece),*clips,*paired)
+
+class H3CompactOverlap:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required':{'positive':('CONDITIONING',),'latent':('LATENT',),'state':(STATE,), 'stage':(['low','high'],), 'model':('MODEL',), 'sigmas':('SIGMAS',)}}
+    RETURN_TYPES=('CONDITIONING','LATENT','MODEL');RETURN_NAMES=('positive','latent','model');FUNCTION='apply';CATEGORY='MiniMax H3/Compact Loop'
+    def apply(self,positive,latent,state,stage,model,sigmas):
+        # Do not mutate the shared model or carry a patched model to the next segment.
+        from .drift_control_av import install_drift_control_av_model, _schedule_values
+        if stage not in ('low','high'):
+            raise ValueError('stage must be low or high')
+        schedule = _schedule_values(sigmas)
+        if len(schedule) < 2:
+            raise ValueError('Connect this stage actual sampling SIGMAS, with at least one step')
+        if state['index']==0:return (positive,latent,model)
+        import torch
+        from comfy.nested_tensor import NestedTensor
+        from comfy.ldm.minimax.model import FRAME_PER_TOKEN
+        overlap=state['overlap'];source=state[stage]['samples'];target=latent['samples']
+        if not getattr(source,'is_nested',False) or not getattr(target,'is_nested',False):
+            raise ValueError('Expected nested H3 video/audio latent at both stages')
+        video,audio=target.tensors;previous=source.tensors[0]
+        if video.shape[3:]!=previous.shape[3:]:raise ValueError('Previous/current stage dimensions differ')
+        tokens=0;frames=0
+        while frames<overlap:
+            frames+=FRAME_PER_TOKEN[tokens%len(FRAME_PER_TOKEN)];tokens+=1
+        if frames!=overlap or tokens>min(video.shape[2],previous.shape[2]):raise ValueError('Invalid H3 overlap token alignment')
+        tail=previous[:,:,-tokens:].to(video.device,video.dtype).clone()
+        merged=video.clone();merged[:,:,:tokens]=tail
+        mask=getattr(latent.get('noise_mask'),'tensors',None)
+        vm=mask[0].clone() if mask else torch.ones((video.shape[0],1,video.shape[2],1,1),device=video.device)
+        am=mask[1].clone() if mask else torch.zeros((audio.shape[0],1,1,audio.shape[-1]),device=audio.device)
+        vm[:,:,:tokens]=0
+        result=dict(latent,samples=NestedTensor((merged,audio)),noise_mask=NestedTensor((vm,am)))
+        # No second hard minimax_keyframes constraint: it would fight the live
+        # sampler mask and over-constrain a potentially biased inherited tail.
+        # Original image/video conditioning remains intact on every segment.
+        patched = install_drift_control_av_model(model,result,sigmas,prefix_steps=tokens)
+        return (positive,result,patched)
+
+class H3CompactEnd:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required':{'flow':('H3_COMPACT_FLOW',{'rawLink':True}),'state':(STATE,), 'low':('LATENT',),'high':('LATENT',),'images':('IMAGE',),'original_audio':('AUDIO',)},
+                'hidden':{'dynprompt':'DYNPROMPT','unique_id':'UNIQUE_ID'}}
+    RETURN_TYPES=('IMAGE','AUDIO');FUNCTION='run';CATEGORY='MiniMax H3/Compact Loop'
+    def run(self,flow,state,low,high,images,original_audio,dynprompt=None,unique_id=None):
+        import torch
+        from comfy_execution.graph_utils import GraphBuilder,is_link
+        if len(images)<state['length']:raise ValueError('Decoded segment shorter than planned frames')
+        next_state=dict(state)
+        next_state['frames']=state['frames']+[images[state['overlap']:state['length']].detach().cpu()]
+        if state['index']+1==state['count']:
+            frames=torch.cat(next_state['frames'])[:state['total']]
+            sr=int(original_audio['sample_rate'])
+            return (frames,dict(original_audio,waveform=original_audio['waveform'][...,:round(len(frames)*sr/24)]))
+        def cpu_latent(value):
+            result=dict(value);result['samples']=value['samples'].to('cpu');result.pop('noise_mask',None);return result
+        next_state.update(index=state['index']+1,low=cpu_latent(low),high=cpu_latent(high))
+        # Clone only ancestors of End that depend on Start; retain model loaders.
+        start=flow[0];end=unique_id;ancestors={};children={}
+        def visit(id):
+            if id in ancestors:return
+            node=dynprompt.get_node(id);ancestors[id]=node
+            for value in node['inputs'].values():
+                if is_link(value):
+                    children.setdefault(value[0],set()).add(id);visit(value[0])
+        visit(end);body={start}
+        def descend(id):
+            for child in children.get(id,()):
+                if child not in body:body.add(child);descend(child)
+        descend(start)
+        if end not in body:raise ValueError('End must depend on Start through the sampling chain')
+        graph=GraphBuilder();clones={id:graph.node(ancestors[id]['class_type']) for id in body}
+        for id,node in clones.items():
+            node.set_override_display_id(dynprompt.get_display_node_id(id))
+            for key,value in ancestors[id]['inputs'].items():
+                node.set_input(key,clones[value[0]].out(value[1]) if is_link(value) and value[0] in body else value)
+        clones[start].set_input('state',next_state)
+        return {'result':(clones[end].out(0),clones[end].out(1)),'expand':graph.finalize()}
+
+NODE_CLASS_MAPPINGS={c.__name__:c for c in (H3CompactStart,H3CompactOverlap,H3CompactEnd)}
+NODE_DISPLAY_NAME_MAPPINGS={'H3CompactStart':'H3 分段循环开始','H3CompactOverlap':'H3 双采样重叠约束','H3CompactEnd':'H3 分段循环结束 / 合并'}
