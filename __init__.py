@@ -31,27 +31,25 @@ class H3CompactStart:
     @classmethod
     def INPUT_TYPES(cls):
         optional = {
+            "audio": ("AUDIO",),
             "state": (STATE,),
             **{f"image{i}": ("IMAGE",) for i in range(9)},
             **{f"Audio{i}": ("AUDIO",) for i in range(3)},
             **{f"video{i}": ("IMAGE",) for i in range(3)},
-            # Keep the original socket names for existing workflows.
             **{f"video_audio{i}": ("AUDIO",) for i in range(3)},
-            # Also expose the requested underscored aliases.
             **{f"video_audio_{i}": ("AUDIO",) for i in range(3)},
         }
         return {
             "required": {
-                "audio": ("AUDIO",),
+                "duration_mode": (["manual", "audio"], {"default": "manual"}),
+                "total_duration": ("FLOAT", {"default": 0.0, "min": 0.0, "step": 0.1}),
                 "segment_frames": ("INT", {"default": 124, "min": 22, "step": 17}),
                 "overlap_frames": ("INT", {"default": 22, "min": 5, "step": 17}),
-                "total_duration": ("FLOAT", {"default": 0.0, "min": 0.0, "step": 0.1}),
             },
             "optional": optional,
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    # The first ten outputs retain their original order for workflow compatibility.
     RETURN_TYPES = (
         "H3_COMPACT_FLOW", STATE, "INT", "AUDIO",
         "IMAGE", "IMAGE", "IMAGE",
@@ -74,19 +72,41 @@ class H3CompactStart:
     CATEGORY = "MiniMax H3/Compact Loop"
 
     def run(
-        self, audio, segment_frames, overlap_frames, total_duration=0.0,
-        state=None, unique_id=None, **inputs
+        self, duration_mode, total_duration, segment_frames, overlap_frames,
+        audio=None, state=None, unique_id=None, **inputs
     ):
         import torch
         import torch.nn.functional as F
 
-        sr = int(audio["sample_rate"])
-        wave = audio["waveform"]
-        audio_duration = wave.shape[-1] / sr
-
-        # 0 means automatic duration from the master audio, preserving old behavior.
         requested_duration = float(total_duration or 0.0)
-        duration = requested_duration if requested_duration > 0 else audio_duration
+        if duration_mode == "audio":
+            if audio is not None:
+                sr = int(audio["sample_rate"])
+                wave = audio["waveform"]
+                duration = wave.shape[-1] / sr
+            elif requested_duration > 0:
+                # A missing optional audio connection falls back to manual duration.
+                duration = requested_duration
+            else:
+                raise ValueError(
+                    "Duration mode is audio, but no master audio is connected; "
+                    "connect audio or enter a positive manual total_duration."
+                )
+        else:
+            duration = requested_duration
+            if duration <= 0:
+                # Avoid failing merely because the optional master audio is absent:
+                # use it only as a fallback when it is actually connected.
+                if audio is not None:
+                    sr = int(audio["sample_rate"])
+                    wave = audio["waveform"]
+                    duration = wave.shape[-1] / sr
+                else:
+                    raise ValueError(
+                        "Manual duration mode requires total_duration > 0. "
+                        "The default 0.0 is a placeholder; enter the target duration."
+                    )
+
         total = max(1, math.ceil(duration * FPS))
         windows = layout(total, segment_frames, overlap_frames)
 
@@ -102,16 +122,20 @@ class H3CompactStart:
             count=len(windows),
             overlap=overlap_frames if index else 0,
             total_duration=total / FPS,
+            duration_mode=duration_mode,
         )
 
-        a = round(start * sr / FPS)
-        b = round((start + length) * sr / FPS)
-        piece = wave[..., a:min(b, wave.shape[-1])]
-        piece = F.pad(piece, (0, max(0, b - a - piece.shape[-1])))
-        segment_audio = dict(audio, waveform=piece)
+        segment_audio = None
+        if audio is not None:
+            sr = int(audio["sample_rate"])
+            wave = audio["waveform"]
+            a = round(start * sr / FPS)
+            b = round((start + length) * sr / FPS)
+            piece = wave[..., a:min(b, wave.shape[-1])]
+            piece = F.pad(piece, (0, max(0, b - a - piece.shape[-1])))
+            segment_audio = dict(audio, waveform=piece)
 
-        # Reference images/audio are pass-through conditioning inputs:
-        # they are intentionally not time-sliced.
+        # Reference images/audio are optional pass-through conditioning inputs.
         reference_images = [inputs.get(f"image{i}") for i in range(9)]
         reference_audios = [inputs.get(f"Audio{i}") for i in range(3)]
 
@@ -129,8 +153,6 @@ class H3CompactStart:
 
         paired = []
         for i in range(3):
-            # Prefer the requested underscored socket; fall back to the
-            # original socket name so older workflow JSON files keep working.
             value = inputs.get(f"video_audio_{i}")
             if value is None:
                 value = inputs.get(f"video_audio{i}")
@@ -228,6 +250,8 @@ class H3CompactEnd:
                 "low": ("LATENT",),
                 "high": ("LATENT",),
                 "images": ("IMAGE",),
+            },
+            "optional": {
                 "original_audio": ("AUDIO",),
             },
             "hidden": {"dynprompt": "DYNPROMPT", "unique_id": "UNIQUE_ID"},
@@ -238,7 +262,7 @@ class H3CompactEnd:
     FUNCTION = "run"
     CATEGORY = "MiniMax H3/Compact Loop"
 
-    def run(self, flow, state, low, high, images, original_audio, dynprompt=None, unique_id=None):
+    def run(self, flow, state, low, high, images, original_audio=None, dynprompt=None, unique_id=None):
         import torch
         import torch.nn.functional as F
         from comfy_execution.graph_utils import GraphBuilder, is_link
@@ -251,12 +275,16 @@ class H3CompactEnd:
         ]
         if state["index"] + 1 == state["count"]:
             frames = torch.cat(next_state["frames"])[:state["total"]]
-            sr = int(original_audio["sample_rate"])
-            target_samples = round(len(frames) * sr / FPS)
-            output_wave = original_audio["waveform"][..., :target_samples]
-            if output_wave.shape[-1] < target_samples:
-                output_wave = F.pad(output_wave, (0, target_samples - output_wave.shape[-1]))
-            return (frames, dict(original_audio, waveform=output_wave))
+            if original_audio is None:
+                output_audio = None
+            else:
+                sr = int(original_audio["sample_rate"])
+                target_samples = round(len(frames) * sr / FPS)
+                output_wave = original_audio["waveform"][..., :target_samples]
+                if output_wave.shape[-1] < target_samples:
+                    output_wave = F.pad(output_wave, (0, target_samples - output_wave.shape[-1]))
+                output_audio = dict(original_audio, waveform=output_wave)
+            return (frames, output_audio)
 
         def cpu_latent(value):
             result = dict(value)
