@@ -241,7 +241,7 @@ class H3CompactOverlap:
         vm = mask[0].clone() if mask else torch.ones(
             (video.shape[0], 1, video.shape[2], 1, 1), device=video.device
         )
-        am = mask[1].clone() if mask else torch.zeros(
+               am = mask[1].clone() if mask else torch.ones(
             (audio.shape[0], 1, 1, audio.shape[-1]), device=audio.device
         )
         vm[:, :, :tokens] = 0
