@@ -1,3 +1,4 @@
+
 """Segment loops around an existing H3 two-pass graph. Fixed 24 fps."""
 import math
 
@@ -57,7 +58,7 @@ class H3CompactStart:
         *("IMAGE",) * 9,
         *("AUDIO",) * 3,
         "AUDIO", "AUDIO", "AUDIO",
-        "FLOAT",
+        "FLOAT", "INT",
     )
     RETURN_NAMES = (
         "flow", "state", "length", "audio",
@@ -66,7 +67,7 @@ class H3CompactStart:
         *(f"image{i}" for i in range(9)),
         *(f"Audio{i}" for i in range(3)),
         "video_audio_0", "video_audio_1", "video_audio_2",
-        "total_duration",
+        "total_duration", "index",
     )
     FUNCTION = "run"
     CATEGORY = "MiniMax H3/Compact Loop"
@@ -170,8 +171,17 @@ class H3CompactStart:
             paired.append(value)
 
         return (
-            "loop", state, length, segment_audio, *clips, *paired,
-            *reference_images, *reference_audios, *paired, state["total_duration"],
+            "loop",
+            state,
+            length,
+            segment_audio,
+            *clips,
+            *paired,
+            *reference_images,
+            *reference_audios,
+            *paired,
+            state["total_duration"],
+            int(state["index"]),
         )
 
 
