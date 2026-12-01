@@ -185,6 +185,7 @@ class H3CompactStart:
         )
 
 
+
 class H3CompactOverlap:
     @classmethod
     def INPUT_TYPES(cls):
@@ -205,15 +206,23 @@ class H3CompactOverlap:
     CATEGORY = "MiniMax H3/Compact Loop"
 
     def apply(self, positive, latent, state, stage, model, sigmas):
-        from .drift_control_av import install_drift_control_av_model, _schedule_values
+        from .drift_control_av import (
+            install_drift_control_av_model,
+            _schedule_values,
+        )
 
         if stage not in ("low", "high"):
             raise ValueError("stage must be low or high")
+
         schedule = _schedule_values(sigmas)
         if len(schedule) < 2:
-            raise ValueError("Connect this stage actual sampling SIGMAS, with at least one step")
+            raise ValueError(
+                "Connect this stage actual sampling SIGMAS, with at least one step"
+            )
+
         if state["index"] == 0:
             return (positive, latent, model)
+
         import torch
         from comfy.nested_tensor import NestedTensor
         from comfy.ldm.minimax.model import FRAME_PER_TOKEN
@@ -221,33 +230,83 @@ class H3CompactOverlap:
         overlap = state["overlap"]
         source = state[stage]["samples"]
         target = latent["samples"]
-        if not getattr(source, "is_nested", False) or not getattr(target, "is_nested", False):
-            raise ValueError("Expected nested H3 video/audio latent at both stages")
+
+        if (
+            not getattr(source, "is_nested", False)
+            or not getattr(target, "is_nested", False)
+        ):
+            raise ValueError(
+                "Expected nested H3 video/audio latent at both stages"
+            )
+
         video, audio = target.tensors
         previous = source.tensors[0]
+
         if video.shape[3:] != previous.shape[3:]:
             raise ValueError("Previous/current stage dimensions differ")
+
         tokens = 0
         frames = 0
+
         while frames < overlap:
-            frames += FRAME_PER_TOKEN[tokens % len(FRAME_PER_TOKEN)]
+            frames += FRAME_PER_TOKEN[
+                tokens % len(FRAME_PER_TOKEN)
+            ]
             tokens += 1
-        if frames != overlap or tokens > min(video.shape[2], previous.shape[2]):
+
+        if frames != overlap or tokens > min(
+            video.shape[2], previous.shape[2]
+        ):
             raise ValueError("Invalid H3 overlap token alignment")
-        tail = previous[:, :, -tokens:].to(video.device, video.dtype).clone()
+
+        tail = previous[:, :, -tokens:].to(
+            video.device, video.dtype
+        ).clone()
+
         merged = video.clone()
         merged[:, :, :tokens] = tail
-        mask = getattr(latent.get("noise_mask"), "tensors", None)
-        vm = mask[0].clone() if mask else torch.ones(
-            (video.shape[0], 1, video.shape[2], 1, 1), device=video.device
+
+        mask = getattr(
+            latent.get("noise_mask"), "tensors", None
         )
-               am = mask[1].clone() if mask else torch.ones(
-            (audio.shape[0], 1, 1, audio.shape[-1]), device=audio.device
-        )
+
+        if mask is not None:
+            if len(mask) < 2:
+                raise ValueError(
+                    "H3 noise_mask must contain video and audio masks"
+                )
+
+            vm = mask[0].clone()
+            am = mask[1].clone()
+        else:
+            vm = torch.ones(
+                (video.shape[0], 1, video.shape[2], 1, 1),
+                device=video.device,
+                dtype=video.dtype,
+            )
+            am = torch.ones(
+                (audio.shape[0], 1, 1, audio.shape[-1]),
+                device=audio.device,
+                dtype=audio.dtype,
+            )
+
         vm[:, :, :tokens] = 0
-        result = dict(latent, samples=NestedTensor((merged, audio)), noise_mask=NestedTensor((vm, am)))
-        patched = install_drift_control_av_model(model, result, sigmas, prefix_steps=tokens)
+
+        result = dict(
+            latent,
+            samples=NestedTensor((merged, audio)),
+            noise_mask=NestedTensor((vm, am)),
+        )
+
+        patched = install_drift_control_av_model(
+            model,
+            result,
+            sigmas,
+            prefix_steps=tokens,
+        )
+
         return (positive, result, patched)
+
 
 
 
