@@ -250,6 +250,7 @@ class H3CompactOverlap:
         return (positive, result, patched)
 
 
+
 class H3CompactEnd:
     @classmethod
     def INPUT_TYPES(cls):
@@ -263,8 +264,12 @@ class H3CompactEnd:
             },
             "optional": {
                 "original_audio": ("AUDIO",),
+                "decoded_audio": ("AUDIO",),
             },
-            "hidden": {"dynprompt": "DYNPROMPT", "unique_id": "UNIQUE_ID"},
+            "hidden": {
+                "dynprompt": "DYNPROMPT",
+                "unique_id": "UNIQUE_ID",
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "AUDIO")
@@ -272,53 +277,266 @@ class H3CompactEnd:
     FUNCTION = "run"
     CATEGORY = "MiniMax H3/Compact Loop"
 
-    def run(self, flow, state, low, high, images, original_audio=None, dynprompt=None, unique_id=None):
+    def run(
+        self,
+        flow,
+        state,
+        low,
+        high,
+        images,
+        original_audio=None,
+        decoded_audio=None,
+        dynprompt=None,
+        unique_id=None,
+    ):
         import torch
         import torch.nn.functional as F
         from comfy_execution.graph_utils import GraphBuilder, is_link
 
-        if len(images) < state["length"]:
-            raise ValueError("Decoded segment shorter than planned frames")
+        fps = FPS
+        index = int(state["index"])
+        overlap_frames = int(state["overlap"])
+        segment_length = int(state["length"])
+
+        # ---------------------------------------------------------
+        # 1. 保存当前轮视频帧，去掉与上一段重复的重叠帧
+        # ---------------------------------------------------------
+        if len(images) < segment_length:
+            raise ValueError(
+                f"Decoded video has {len(images)} frames, "
+                f"but current segment requires {segment_length} frames."
+            )
+
         next_state = dict(state)
-        next_state["frames"] = state["frames"] + [
-            images[state["overlap"]:state["length"]].detach().cpu()
-        ]
-        if state["index"] + 1 == state["count"]:
-            frames = torch.cat(next_state["frames"])[:state["total"]]
-            if original_audio is None:
-                output_audio = None
-            else:
-                sr = int(original_audio["sample_rate"])
-                target_samples = round(len(frames) * sr / FPS)
-                output_wave = original_audio["waveform"][..., :target_samples]
-                if output_wave.shape[-1] < target_samples:
-                    output_wave = F.pad(output_wave, (0, target_samples - output_wave.shape[-1]))
-                output_audio = dict(original_audio, waveform=output_wave)
+
+        current_frames = images[
+            overlap_frames:segment_length
+        ].detach().cpu()
+
+        next_state["frames"] = (
+            state.get("frames", []) + [current_frames]
+        )
+
+        # ---------------------------------------------------------
+        # 2. 保存当前轮 VAE 解码音频
+        #    第一段不裁剪，后续段裁剪 overlap 对应的音频
+        # ---------------------------------------------------------
+        audio_enabled = state.get("generated_audio_enabled")
+
+        if audio_enabled is None:
+            audio_enabled = decoded_audio is not None
+
+        if audio_enabled and decoded_audio is None:
+            raise ValueError(
+                f"Loop segment {index}: decoded_audio is missing. "
+                "Connect the audio VAE Decode output on every loop iteration."
+            )
+
+        if not audio_enabled and decoded_audio is not None:
+            raise ValueError(
+                "decoded_audio was connected after the first segment. "
+                "Keep decoded_audio connected consistently for every segment."
+            )
+
+        next_state["generated_audio_enabled"] = audio_enabled
+
+        audio_chunks = list(state.get("generated_audio_chunks", []))
+
+        if decoded_audio is not None:
+            if "waveform" not in decoded_audio:
+                raise ValueError("decoded_audio has no waveform.")
+
+            if "sample_rate" not in decoded_audio:
+                raise ValueError("decoded_audio has no sample_rate.")
+
+            sample_rate = int(decoded_audio["sample_rate"])
+            waveform = decoded_audio["waveform"]
+
+            if sample_rate <= 0:
+                raise ValueError("Invalid decoded_audio sample_rate.")
+
+            if not isinstance(waveform, torch.Tensor):
+                raise TypeError("decoded_audio waveform must be a torch.Tensor.")
+
+            if waveform.ndim < 2:
+                raise ValueError(
+                    "decoded_audio waveform must have at least "
+                    "[channels, samples] dimensions."
+                )
+
+            # 计算当前段需要裁掉的重叠音频采样数
+            trim_samples = round(
+                overlap_frames * sample_rate / fps
+            )
+
+            # 当前段的目标音频采样数
+            segment_samples = round(
+                segment_length * sample_rate / fps
+            )
+
+            # 转移到 CPU，避免循环过程中占用 GPU 显存
+            waveform = waveform.detach().cpu()
+
+            if waveform.shape[-1] < trim_samples:
+                raise ValueError(
+                    f"Segment {index}: decoded audio is shorter than "
+                    "the overlap duration."
+                )
+
+            # 去掉当前段开头与上一段重复的音频
+            waveform = waveform[..., trim_samples:]
+
+            # 当前段理论上剩余的音频长度
+            expected_samples = max(
+                0, segment_samples - trim_samples
+            )
+
+            # 对齐当前段长度，处理 VAE 解码带来的采样数差异
+            if waveform.shape[-1] > expected_samples:
+                waveform = waveform[..., :expected_samples]
+            elif waveform.shape[-1] < expected_samples:
+                waveform = F.pad(
+                    waveform,
+                    (0, expected_samples - waveform.shape[-1])
+                )
+
+            if audio_chunks:
+                previous = audio_chunks[0]
+
+                if int(previous["sample_rate"]) != sample_rate:
+                    raise ValueError(
+                        "Decoded audio sample_rate changed between loop segments."
+                    )
+
+                previous_wave = previous["waveform"]
+
+                if previous_wave.shape[:-1] != waveform.shape[:-1]:
+                    raise ValueError(
+                        "Decoded audio channel/batch dimensions changed "
+                        "between loop segments."
+                    )
+
+            audio_chunks.append({
+                "waveform": waveform,
+                "sample_rate": sample_rate,
+            })
+
+        next_state["generated_audio_chunks"] = audio_chunks
+
+        # ---------------------------------------------------------
+        # 3. 判断是否为最后一段
+        # ---------------------------------------------------------
+        is_last = index + 1 == int(state["count"])
+
+        if is_last:
+            # -------------------------------
+            # 合并视频
+            # -------------------------------
+            frames = torch.cat(
+                next_state["frames"], dim=0
+            )[:int(state["total"])]
+
+            # -------------------------------
+            # 合并生成音频
+            # -------------------------------
+            output_audio = None
+
+            if audio_enabled and audio_chunks:
+                sample_rate = int(audio_chunks[0]["sample_rate"])
+
+                output_wave = torch.cat(
+                    [item["waveform"] for item in audio_chunks],
+                    dim=-1,
+                )
+
+                # 以最终视频帧数作为唯一时间轴
+                target_samples = round(
+                    len(frames) * sample_rate / fps
+                )
+
+                if output_wave.shape[-1] > target_samples:
+                    output_wave = output_wave[..., :target_samples]
+
+                elif output_wave.shape[-1] < target_samples:
+                    output_wave = F.pad(
+                        output_wave,
+                        (0, target_samples - output_wave.shape[-1])
+                    )
+
+                output_audio = {
+                    "waveform": output_wave,
+                    "sample_rate": sample_rate,
+                }
+
+            # -------------------------------
+            # 如果没有生成音频，则保留原始音频
+            # -------------------------------
+            elif original_audio is not None:
+                sample_rate = int(original_audio["sample_rate"])
+
+                target_samples = round(
+                    len(frames) * sample_rate / fps
+                )
+
+                original_wave = original_audio["waveform"].detach().cpu()
+
+                if original_wave.shape[-1] > target_samples:
+                    original_wave = original_wave[..., :target_samples]
+
+                elif original_wave.shape[-1] < target_samples:
+                    original_wave = F.pad(
+                        original_wave,
+                        (0, target_samples - original_wave.shape[-1])
+                    )
+
+                output_audio = dict(
+                    original_audio,
+                    waveform=original_wave,
+                )
+
             return (frames, output_audio)
 
+        # ---------------------------------------------------------
+        # 4. 保存两阶段 LATENT，供下一轮重叠约束使用
+        # ---------------------------------------------------------
         def cpu_latent(value):
             result = dict(value)
             result["samples"] = value["samples"].to("cpu")
             result.pop("noise_mask", None)
             return result
 
-        next_state.update(index=state["index"] + 1, low=cpu_latent(low), high=cpu_latent(high))
+        next_state.update(
+            index=index + 1,
+            low=cpu_latent(low),
+            high=cpu_latent(high),
+        )
+
+        # ---------------------------------------------------------
+        # 5. 构建下一轮循环图
+        # ---------------------------------------------------------
         start = flow[0]
         end = unique_id
+
         ancestors = {}
         children = {}
 
         def visit(node_id):
             if node_id in ancestors:
                 return
+
             node = dynprompt.get_node(node_id)
             ancestors[node_id] = node
+
             for value in node["inputs"].values():
                 if is_link(value):
-                    children.setdefault(value[0], set()).add(node_id)
+                    children.setdefault(
+                        value[0], set()
+                    ).add(node_id)
+
                     visit(value[0])
 
         visit(end)
+
         body = {start}
 
         def descend(node_id):
@@ -328,19 +546,44 @@ class H3CompactEnd:
                     descend(child)
 
         descend(start)
+
         if end not in body:
-            raise ValueError("End must depend on Start through the sampling chain")
+            raise ValueError(
+                "End must depend on Start through the sampling chain."
+            )
+
         graph = GraphBuilder()
-        clones = {node_id: graph.node(ancestors[node_id]["class_type"]) for node_id in body}
+
+        clones = {
+            node_id: graph.node(
+                ancestors[node_id]["class_type"]
+            )
+            for node_id in body
+        }
+
         for node_id, node in clones.items():
-            node.set_override_display_id(dynprompt.get_display_node_id(node_id))
+            node.set_override_display_id(
+                dynprompt.get_display_node_id(node_id)
+            )
+
             for key, value in ancestors[node_id]["inputs"].items():
                 node.set_input(
                     key,
-                    clones[value[0]].out(value[1]) if is_link(value) and value[0] in body else value,
+                    clones[value[0]].out(value[1])
+                    if is_link(value) and value[0] in body
+                    else value,
                 )
+
+        # 将更新后的 state 传入下一轮 Start
         clones[start].set_input("state", next_state)
-        return {"result": (clones[end].out(0), clones[end].out(1)), "expand": graph.finalize()}
+
+        return {
+            "result": (
+                clones[end].out(0),
+                clones[end].out(1),
+            ),
+            "expand": graph.finalize(),
+        }
 
 
 NODE_CLASS_MAPPINGS = {
