@@ -290,13 +290,41 @@ class H3CompactOverlap:
                 dtype=audio.dtype,
             )
 
+       
         vm[:, :, :tokens] = 0
+
+        # H3 audio latent: [B, C, 2, T], 40 Hz.
+        previous_audio = source.tensors[1]
+        audio_tokens = round(overlap * 40 / FPS)
+        if (
+            audio.ndim != 4
+            or previous_audio.ndim != 4
+            or audio.shape[:-1] != previous_audio.shape[:-1]
+            or not 0 < audio_tokens <= previous_audio.shape[-1]
+            or audio_tokens >= audio.shape[-1]
+        ):
+            raise ValueError("Invalid H3 audio overlap alignment")
+
+        am = torch.broadcast_to(
+            am.to(device=audio.device), audio.shape
+        ).clone()
+        audio = audio.clone()
+        audio_tail = previous_audio[..., -audio_tokens:].to(
+            device=audio.device, dtype=audio.dtype
+        )
+        audio[..., :audio_tokens] = torch.where(
+            am[..., :audio_tokens] > 0,
+            audio_tail,
+            audio[..., :audio_tokens],
+        )
+        am[..., :audio_tokens] = 0
 
         result = dict(
             latent,
             samples=NestedTensor((merged, audio)),
             noise_mask=NestedTensor((vm, am)),
         )
+
 
         patched = install_drift_control_av_model(
             model,
