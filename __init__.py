@@ -144,12 +144,19 @@ class H3CompactStart:
         for i in range(3):
             value = inputs.get(f"video{i}")
             if value is not None:
-                required_frames = min(start + length, total)
-                if len(value) < required_frames:
-                    raise ValueError(f"video{i} is shorter than the requested total timeline")
-                value = value[start:min(start + length, len(value))]
-                if len(value) < length:
-                    value = torch.cat([value, value[-1:].repeat(length - len(value), 1, 1, 1)])
+                               if len(value) == 0:
+                    raise ValueError(f"video{i} contains no frames")
+
+                last_frame = value[-1:]
+                if start >= len(value):
+                    value = last_frame.repeat(length, 1, 1, 1)
+                else:
+                    value = value[start:min(start + length, len(value))]
+                    if len(value) < length:
+                        value = torch.cat([
+                            value,
+                            last_frame.repeat(length - len(value), 1, 1, 1)
+                        ], dim=0)
             clips.append(value)
 
         paired = []
