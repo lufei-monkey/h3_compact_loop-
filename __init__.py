@@ -140,7 +140,7 @@ class H3CompactStart:
         reference_images = [inputs.get(f"image{i}") for i in range(9)]
         reference_audios = [inputs.get(f"Audio{i}") for i in range(3)]
 
-         clips = []
+        clips = []
         for i in range(3):
             value = inputs.get(f"video{i}")
             if value is not None:
