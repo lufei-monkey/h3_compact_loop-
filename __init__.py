@@ -169,11 +169,11 @@ class H3CompactStart:
                 w = value["waveform"]
                 left = round(start * rate / FPS)
                 right = round((start + length) * rate / FPS)
-                required_samples = round(min(start + length, total) * rate / FPS)
-                if w.shape[-1] < required_samples:
-                    raise ValueError(f"video_audio_{i} is shorter than the requested total timeline")
-                w = w[..., left:min(right, w.shape[-1])]
-                w = F.pad(w, (0, max(0, right - left - w.shape[-1])))
+                if left >= w.shape[-1]:
+                    w = w.new_zeros((*w.shape[:-1], right - left))
+                else:
+                    w = w[..., left:min(right, w.shape[-1])]
+                    w = F.pad(w, (0, max(0, right - left - w.shape[-1])))
                 value = dict(value, waveform=w)
             paired.append(value)
 
