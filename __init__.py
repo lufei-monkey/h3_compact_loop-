@@ -521,6 +521,13 @@ class H3CompactEnd:
         # 3. 判断是否为最后一段
         # ---------------------------------------------------------
         is_last = index + 1 == int(state["count"])
+        print(
+            f"[H3CompactEnd] Segment {index + 1}/{state['count']} "
+            f"| index={index} "
+            f"| total_frames={state['total']} "
+            f"| total_duration={state['total_duration']:.3f}s "
+            f"| is_last={is_last}",
+            flush=True)
 
         if is_last:
             # -------------------------------
